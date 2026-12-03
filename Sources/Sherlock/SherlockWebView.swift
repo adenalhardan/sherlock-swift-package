@@ -1,0 +1,231 @@
+import Combine
+import SwiftUI
+import UIKit
+import WebKit
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+private enum WebBridgeMessage: Decodable {
+    case submitted(url: URL?, status: SherlockSubmissionStatus)
+    case status(SherlockSubmissionStatus)
+
+    private enum CodingKeys: String, CodingKey {
+        case event
+        case url
+        case status
+    }
+
+    private enum EventKind: String, Decodable {
+        case submitted
+        case status
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        switch try container.decode(EventKind.self, forKey: .event) {
+        case .submitted:
+            let url = try container.decodeIfPresent(String.self, forKey: .url).flatMap(URL.init(string:))
+            let status = try container.decodeIfPresent(SherlockSubmissionStatus.self, forKey: .status) ?? .queued
+            self = .submitted(url: url, status: status)
+        case .status:
+            self = .status(try container.decode(SherlockSubmissionStatus.self, forKey: .status))
+        }
+    }
+}
+
+enum SherlockLoadState: Equatable {
+    case loading
+    case loaded
+    case failed(SherlockError)
+}
+
+@MainActor
+final class SherlockWebViewSession: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+    static let messageHandlerName = "sherlock"
+    static let portalBackgroundColor = UIColor(
+        red: 0xfd / 255,
+        green: 0xfd / 255,
+        blue: 0xfd / 255,
+        alpha: 1
+    )
+
+    let configuration: SherlockConfiguration
+    let webView: WKWebView
+
+    @Published private(set) var loadState: SherlockLoadState = .loading
+
+    var onEvent: (@MainActor (SherlockEvent) -> Void)?
+    var onError: (@MainActor (SherlockError) -> Void)?
+
+    init(configuration: SherlockConfiguration) {
+        self.configuration = configuration
+
+        let webConfiguration = WKWebViewConfiguration()
+        webConfiguration.allowsInlineMediaPlayback = true
+
+        self.webView = WKWebView(frame: .zero, configuration: webConfiguration)
+        super.init()
+
+        webConfiguration.userContentController.add(
+            WeakScriptMessageHandler(target: self),
+            name: Self.messageHandlerName
+        )
+
+        webView.backgroundColor = Self.portalBackgroundColor
+        webView.isOpaque = false
+        webView.scrollView.backgroundColor = Self.portalBackgroundColor
+        webView.allowsBackForwardNavigationGestures = false
+        webView.allowsLinkPreview = false
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+    }
+
+    func load() {
+        loadState = .loading
+        webView.load(URLRequest(url: configuration.submitURL))
+    }
+
+    func teardown() {
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: Self.messageHandlerName
+        )
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == Self.messageHandlerName,
+              JSONSerialization.isValidJSONObject(message.body),
+              let data = try? JSONSerialization.data(withJSONObject: message.body),
+              let bridgeMessage = try? JSONDecoder().decode(WebBridgeMessage.self, from: data) else {
+            return
+        }
+
+        switch bridgeMessage {
+        case .submitted(let url, let status):
+            onEvent?(.submitted(url: url, status: status))
+        case .status(let status):
+            onEvent?(.statusLoaded(status))
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        if let url = navigationAction.request.url,
+           navigationAction.navigationType == .linkActivated,
+           navigationAction.targetFrame?.isMainFrame ?? true,
+           !isPortalURL(url) {
+            UIApplication.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
+    ) {
+        if navigationResponse.isForMainFrame,
+           let httpResponse = navigationResponse.response as? HTTPURLResponse,
+           httpResponse.statusCode == 404 || httpResponse.statusCode >= 500 {
+            let error = SherlockError.httpError(statusCode: httpResponse.statusCode)
+            loadState = .failed(error)
+            onError?(error)
+            decisionHandler(.cancel)
+            return
+        }
+
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loadState = .loaded
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleLoadFailure(error)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        handleLoadFailure(error)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            UIApplication.shared.open(url)
+        }
+        return nil
+    }
+
+    private func handleLoadFailure(_ error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            return
+        }
+
+        let portalError = SherlockError.loadFailed(description: error.localizedDescription)
+        loadState = .failed(portalError)
+        onError?(portalError)
+    }
+
+    private func isPortalURL(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https"
+            && url.host?.lowercased() == "portal.gotsherlock.com"
+            && (url.port == nil || url.port == 443)
+    }
+}
+
+struct SherlockWebView: UIViewRepresentable {
+    let session: SherlockWebViewSession
+    let onEvent: (@MainActor (SherlockEvent) -> Void)?
+    let onError: (@MainActor (SherlockError) -> Void)?
+
+    func makeUIView(context: Context) -> WKWebView {
+        session.onEvent = onEvent
+        session.onError = onError
+        return session.webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        session.onEvent = onEvent
+        session.onError = onError
+    }
+}
