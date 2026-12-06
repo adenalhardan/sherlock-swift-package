@@ -1,10 +1,9 @@
 import Foundation
 
 public enum SherlockSubmissionStatus: String, Sendable, Equatable, Decodable {
-    case queued
-    case passed
-    case failed
-    case unprocessable
+    case pending
+    case done
+    case error
 }
 
 public enum SherlockEvent: Sendable, Equatable {

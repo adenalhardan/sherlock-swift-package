@@ -38,7 +38,7 @@ private enum WebBridgeMessage: Decodable {
         switch try container.decode(EventKind.self, forKey: .event) {
         case .submitted:
             let url = try container.decodeIfPresent(String.self, forKey: .url).flatMap(URL.init(string:))
-            let status = try container.decodeIfPresent(SherlockSubmissionStatus.self, forKey: .status) ?? .queued
+            let status = try container.decodeIfPresent(SherlockSubmissionStatus.self, forKey: .status) ?? .pending
             self = .submitted(url: url, status: status)
         case .status:
             self = .status(try container.decode(SherlockSubmissionStatus.self, forKey: .status))
